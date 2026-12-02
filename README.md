@@ -559,6 +559,10 @@ open_rps/
 │   ├── restaurante_polanco.orps.json  # El restaurante de la práctica de Acrylic Wi-Fi (1.9.0, sin el plano)
 │   └── tipos_de_antenas.orps.json     # La práctica de tipos de antenas de RPS (1.9.0)
 ├── tests/                # Tests unitarios (unittest de la librería estándar)
+│   └── validation/       # Validación externa (ITU-R, COST 231, libros de texto y terceros)
+├── docs/
+│   └── VALIDACION.md     # Qué está validado, contra qué, con qué resultado, y qué no
+├── tools/                # Scripts auxiliares para regenerar datos de referencia de terceros
 └── output/               # Archivos de ejemplo generados (CSV, JSON, mapas SVG)
 ```
 
@@ -922,7 +926,14 @@ Cubren valores de referencia de FSPL, Hata y COST-231, la asíntota $d^4$ del mo
 * **Antenas y potencia:** mW a dBm, ganancia y haces coherentes, y que la interfaz tenga los mismos modelos y la misma fórmula de la losa (con node, si está instalado).
 * **El ejemplo del restaurante:** muros, AP, la escala de la práctica, que el plano caiga sobre los muros y la cobertura de cada salón.
 
-`tests/test_gui_server.py` arranca el servidor de la interfaz en un puerto libre y prueba la API: archivos estáticos, protección frente a rutas `../`, simulación y decodificación de las grillas, exportaciones, receptor de prueba, errores y rechazo de peticiones de otros orígenes.
+`tests/test_gui_server.py` arranca el servidor de la interfaz en un puerto libre y prueba la API: archivos estáticos, protección frente a rutas `../`, simulación y decodificación de las grillas, exportaciones, receptor de prueba, errores y rechazo de peticiones de otros orígenes. `tests/test_security_and_fixes.py` cubre además las correcciones de seguridad (bloqueo de lectura de archivos en CSV, validación de `Host`/`Origin`, límites numéricos) y regresiones físicas/Wi-Fi.
+
+`tests/validation/` contrasta los módulos base de OpenRPS con **referencias externas**: Recomendaciones ITU-R, el informe COST 231, ejemplos de libros de texto, soluciones analíticas y resultados guardados de bibliotecas de terceros (`tmm` y `pyroomacoustics`, sin necesitar internet ni esas bibliotecas en tiempo de ejecución; ~2 s). El detalle completo, con las diferencias medidas y lo que no está validado, está en [`docs/VALIDACION.md`](docs/VALIDACION.md):
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests/validation -t tests -v
+OPENRPS_VALIDATION_REPORT=/tmp/validacion.json PYTHONPATH=src python3 -m unittest discover -s tests
+```
 
 Para repetir la comparación bit a bit contra una copia real de la versión 1.2.0 (el test se omite si la variable no está definida):
 
@@ -937,7 +948,7 @@ OPEN_RPS_REFERENCE_SRC=/tmp/openrps-1.2.0/src python3 -m unittest tests.test_v1_
 
 OpenRPS es un simulador didáctico de primer orden. Antes de usar sus resultados conviene tener presente lo que **no** modela:
 
-* **Sin validación experimental propia.** Los modelos están comprobados contra sus fórmulas, casos calculados a mano y entre sí (p. ej. ray tracing coherente frente a Two-Ray), no contra campañas de medición ni contra el RPS original u otra herramienta de referencia. Desde 1.7.0 puedes comparar con tus propias mediciones y calibrar el escenario (sección 1.H). Ten en cuenta dos cosas:
+* **Validado contra referencias analíticas y publicadas, no contra campañas de campo.** Los modelos base están contrastados en [`tests/validation/`](tests/validation/) con ITU-R P.525, P.2040, P.529 y P.1407, el informe COST 231, libros de texto (Rappaport; Beard y Stallings), soluciones cerradas del método de imágenes y datos de `tmm` y `pyroomacoustics` (ver [`docs/VALIDACION.md`](docs/VALIDACION.md)); la difracción UTD y las losas de muro/máscaras Wi-Fi se contrastan en `tests/test_v1_5.py`–`tests/test_v1_9.py` frente a ITU-R P.526, matriz de transferencia e integración numérica. **No hay validación con mediciones de campo ni con otro trazador de rayos de radio** (la comparación con Sionna RT está preparada pero requiere una CPU con AVX). Desde 1.7.0 puedes comparar con tus propias mediciones y calibrar el escenario (sección 1.H). Ten en cuenta dos cosas:
   * La calibración ajusta los parámetros del modelo, no corrige lo que el modelo no tiene. Las pérdidas calibradas absorben los muebles, la gente o los muros que falten en el dibujo, así que solo valen para ese escenario.
   * Las mediciones de ejemplo son sintéticas.
 * **Suma incoherente por defecto; la coherente es idealizada.** Por defecto el trazador suma $|a_k|^2$ rayo a rayo: da la potencia media local, sin interferencia ni desvanecimiento rápido, y por eso difiere de `TwoRayGroundReflection`. Con `coherent=True` aparecen los desvanecimientos (y la igualdad con Two-Ray), pero la posición exacta de cada nulo depende de fases calculadas sobre una geometría perfecta (suelo y muros lisos, posiciones exactas al milímetro, una sola frecuencia): sirve para ver el fenómeno y su estadística, no para predecir dónde habrá un nulo en un entorno real. Además el patrón varía en distancias del orden de λ, así que una grilla de metros solo lo muestrea (los mapas coherentes parecen "ruidosos" por ese motivo).

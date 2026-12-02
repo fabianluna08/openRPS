@@ -26,6 +26,7 @@ import json
 import math
 import os
 import posixpath
+import socket
 import tempfile
 import threading
 import traceback
@@ -39,18 +40,22 @@ from urllib.parse import unquote, urlsplit
 import numpy as np
 
 from .. import __version__
-from ..project import (EXAMPLES, HATA_ENVIRONMENTS, PENETRATION_MODELS, REFLECTION_MODELS, SIMULATION_MODES,
-                       Project, ProjectError, default_materials)
+from ..project import (EXAMPLES, HATA_ENVIRONMENTS, MAX_MEASUREMENTS, PENETRATION_MODELS,
+                       REFLECTION_MODELS, SIMULATION_MODES, Project, ProjectError, default_materials)
 from ..channel_plan import plan_channels
 from ..measurements import calibrate, compare, read_csv
 from ..visualizer import MapVisualizer
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_BODY_BYTES = 64 * 1024 * 1024     # a project can carry its floor plan image (up to ~30 MB as text)
+REQUEST_TIMEOUT_S = 30.0
 MAX_CACHED_RESULTS = 4
 # Per-transmitter power grids are sent only while their total size stays reasonable
 MAX_PER_TX_VALUES = 4_000_000
-SVG_METRICS = ("rx_power", "best_server", "delay_spread", "sinr", "interference")
+SVG_METRICS = (
+    "rx_power", "path_loss", "best_server", "delay_spread", "angular_spread",
+    "sinr", "interference", "wifi_rate", "wifi_mcs", "wifi_contention",
+)
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json",
                  ".png": "image/png", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8",
@@ -146,6 +151,11 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
     server_version = f"OpenRPS/{__version__}"
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        if getattr(self, "connection", None) is not None:
+            self.connection.settimeout(REQUEST_TIMEOUT_S)
+
     # ----- plumbing
     def log_message(self, format, *args):        # noqa: A002 (signature of the base class)
         if getattr(self.server, "verbose", False):
@@ -157,6 +167,7 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         for key, value in (extra_headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -171,23 +182,62 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
         self._json(status, {"error": message})
 
     def _read_json(self) -> Any:
-        length = int(self.headers.get("Content-Length") or 0)
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            raise ProjectError("Transfer-Encoding no soportado")
+        cl_values = self.headers.get_all("Content-Length") or []
+        if len(cl_values) > 1 and len({v.strip() for v in cl_values}) > 1:
+            self.close_connection = True
+            raise ProjectError("cabecera Content-Length conflictiva")
+        try:
+            length = int((cl_values[0] if cl_values else "0").strip() or "0")
+        except ValueError:
+            self.close_connection = True
+            raise ProjectError("cabecera Content-Length inválida") from None
         if length <= 0:
+            self.close_connection = True
             raise ProjectError("la petición no tiene cuerpo JSON")
         if length > MAX_BODY_BYTES:
+            self.close_connection = True
             raise ProjectError("la petición es demasiado grande")
         try:
             return json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ProjectError(f"JSON inválido: {error}") from None
 
+    def _valid_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False
+        bind_host = getattr(self.server, "bind_host", "127.0.0.1")
+        port = self.server.server_address[1]
+        if bind_host in ("127.0.0.1", "localhost", "::1"):
+            allowed = {
+                f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}",
+                "127.0.0.1", "localhost", "[::1]",
+            }
+            return host in allowed
+        if bind_host in ("", "0.0.0.0", "::"):
+            return True
+        if ":" in bind_host and not bind_host.startswith("["):
+            return host in {f"[{bind_host}]:{port}", f"[{bind_host}]"}
+        return host in {f"{bind_host}:{port}", bind_host}
+
     def _same_origin(self) -> bool:
         """Reject requests sent by other web sites (the API is only for the page served here)."""
+        if not self._valid_host():
+            return False
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
+            return False
         origin = self.headers.get("Origin")
         if not origin:
             return True
-        host = self.headers.get("Host", "")
-        return urlsplit(origin).netloc == host
+        parsed = urlsplit(origin)
+        host = (self.headers.get("Host") or "").strip()
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or not host:
+            return False
+        return parsed.netloc.lower() == host.lower()
 
     # ----- verbs
     def do_HEAD(self):
@@ -196,17 +246,26 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
         try:
+            if not self._valid_host():
+                self._error(HTTPStatus.FORBIDDEN, "host no permitido")
+                return
             if path.startswith("/api/"):
                 self._api_get(path)
             else:
                 self._static(path)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except Exception:                                    # pragma: no cover - last resort
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, traceback.format_exc(limit=1).strip().splitlines()[-1])
 
     def do_POST(self):
         path = unquote(urlsplit(self.path).path)
         if not self._same_origin():
-            self._error(HTTPStatus.FORBIDDEN, "origen no permitido")
+            self.close_connection = True
+            try:
+                self._error(HTTPStatus.FORBIDDEN, "origen no permitido")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         try:
             body = self._read_json()
@@ -228,15 +287,18 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
                 text = body.get("csv")
                 if not isinstance(text, str):
                     raise ProjectError("falta el texto del CSV")
-                measurements = read_csv(text, project.transmitters)
+                measurements = read_csv(io.StringIO(text), project.transmitters)
+                if len(measurements) > MAX_MEASUREMENTS:
+                    raise ProjectError(f"mediciones: hay {len(measurements)} (máximo {MAX_MEASUREMENTS})")
                 self._json(HTTPStatus.OK, {"measurements": [m.__dict__ for m in measurements]})
             elif path == "/api/compare":
                 self._json(HTTPStatus.OK, compare(self._project(body)).to_dict())
             elif path == "/api/calibrate":
-                self._json(HTTPStatus.OK, calibration_payload(self._project(body), body.get("options") or {}))
+                options = self._options(body)
+                self._json(HTTPStatus.OK, calibration_payload(self._project(body), options))
             elif path == "/api/wifi/plan":
                 project = self._project(body)
-                options = body.get("options") or {}
+                options = self._options(body)
                 # The last simulation of this same project, if the page says it is still valid (its transmitters
                 # must match); else the plan simulates it
                 cached = self.server.results.get(str(body.get("result_id") or ""))
@@ -247,6 +309,8 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, plan.to_dict())
             else:
                 self._error(HTTPStatus.NOT_FOUND, f"ruta desconocida {path}")
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except ProjectError as error:
             self._error(HTTPStatus.BAD_REQUEST, str(error))
         except ValueError as error:            # e.g. a model asked for impossible parameters
@@ -255,6 +319,15 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, traceback.format_exc(limit=2).strip().splitlines()[-1])
 
     # ----- API
+    @staticmethod
+    def _options(body) -> Dict[str, Any]:
+        raw_opts = body.get("options")
+        if raw_opts is None:
+            return {}
+        if not isinstance(raw_opts, dict):
+            raise ProjectError("las opciones deben ser un objeto JSON")
+        return raw_opts
+
     @staticmethod
     def _project(body) -> Project:
         if not isinstance(body, dict) or "project" not in body:
@@ -302,6 +375,9 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
                 if metric in ("sinr", "interference") and result.sinr_db is None:
                     self._error(HTTPStatus.BAD_REQUEST, "este resultado no tiene SINR (actívalo en la configuración)")
                     return
+                if metric in ("wifi_rate", "wifi_mcs", "wifi_contention") and result.wifi_rate_mbps is None:
+                    self._error(HTTPStatus.BAD_REQUEST, "este resultado no tiene datos Wi-Fi (asigna un canal Wi-Fi a los transmisores)")
+                    return
                 path, mime, name = os.path.join(tmp, "r.svg"), "image/svg+xml", f"coverage_{metric}.svg"
                 MapVisualizer.export_svg(result, path, metric=metric)
             else:
@@ -313,6 +389,9 @@ class OpenRPSRequestHandler(BaseHTTPRequestHandler):
 
     # ----- static files
     def _static(self, path: str):
+        if "\x00" in path:
+            self._error(HTTPStatus.NOT_FOUND, "no encontrado")
+            return
         if path in ("", "/"):
             path = "/index.html"
         relative = posixpath.normpath(path).lstrip("/")
@@ -334,7 +413,10 @@ class OpenRPSServer(ThreadingHTTPServer):
 
     def __init__(self, address: Tuple[str, int], initial_project: Optional[Project] = None,
                  initial_project_path: Optional[str] = None, verbose: bool = False):
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(address, OpenRPSRequestHandler)
+        self.bind_host = address[0]
         self.results = ResultCache()
         self.initial_project = initial_project
         self.initial_project_path = initial_project_path
@@ -343,7 +425,12 @@ class OpenRPSServer(ThreadingHTTPServer):
     @property
     def url(self) -> str:
         host, port = self.server_address[:2]
-        host = "127.0.0.1" if host in ("", "0.0.0.0") else host
+        if host in ("", "0.0.0.0"):
+            host = "127.0.0.1"
+        elif host == "::":
+            host = "[::1]"
+        elif ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         return f"http://{host}:{port}/"
 
 

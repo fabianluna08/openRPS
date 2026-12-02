@@ -27,6 +27,7 @@ export class Store {
     this.redoStack = [];
     this.listeners = {};
     this.log = [];
+    this.projectEpoch = 0;
     // Imágenes del plano de fondo: fuera del JSON del proyecto (que guarda "image:<n>"), para que el historial
     // y las peticiones al servidor no copien megabytes en cada cambio
     this.images = new Map();          // token -> data URL
@@ -47,10 +48,21 @@ export class Store {
   // ----- proyecto
   setProject(project, { keepHistory = false } = {}) {
     if (keepHistory) this.checkpoint();
-    else { this.undoStack = []; this.redoStack = []; }
+    else {
+      this.undoStack = [];
+      this.redoStack = [];
+      const keepToken = project && project.floor_plan && project.floor_plan.image;
+      const keepUrl = keepToken && this.images.has(keepToken) ? this.images.get(keepToken) : null;
+      const keepImg = keepToken && this.imageElements.has(keepToken) ? this.imageElements.get(keepToken) : null;
+      this.images.clear();
+      this.imageElements.clear();
+      if (keepUrl) this.images.set(keepToken, keepUrl);
+      if (keepImg) this.imageElements.set(keepToken, keepImg);
+    }
     this.project = this.internImages(project);
     this.comparison = null;
     this.calibration = null;
+    this.projectEpoch += 1;
     this.revision += 1;
     this.savedRevision = this.revision;
     this.selection = null;
@@ -93,8 +105,11 @@ export class Store {
       if (t.wifi_channel === null || t.wifi_channel === undefined) for (const k of WIFI_TX_KEYS) delete t[k];
     }
     const st = p.settings;
-    if (!wifi && Object.entries(WIFI_SETTINGS_DEFAULTS).every(([k, v]) => st[k] === undefined || st[k] === v)) {
+    const hasWifiSettings = Object.entries(WIFI_SETTINGS_DEFAULTS).some(([k, v]) => st[k] !== undefined && st[k] !== v);
+    if (!wifi && !hasWifiSettings) {
       for (const k of Object.keys(WIFI_SETTINGS_DEFAULTS)) delete st[k];
+    } else if (hasWifiSettings && st.wifi_standard === undefined) {
+      st.wifi_standard = WIFI_SETTINGS_DEFAULTS.wifi_standard;
     }
     // El espesor de los muros (1.9) también: un muro sin espesor usa la pérdida de su material
     let thickness = false;
@@ -104,7 +119,7 @@ export class Store {
     }
     // Versión del formato: 1 sin plano, mediciones ni Wi-Fi (lo abren OpenRPS 1.4 a 1.6), 2 con plano o
     // mediciones (1.7), 3 con Wi-Fi (1.8), 4 con espesor de muros (1.9)
-    p.version = thickness ? 4 : wifi || "wifi_standard" in st ? 3 : p.floor_plan || p.measurements ? 2 : 1;
+    p.version = thickness ? 4 : wifi || hasWifiSettings || "wifi_standard" in st ? 3 : p.floor_plan || p.measurements ? 2 : 1;
     return p;
   }
 
@@ -112,7 +127,7 @@ export class Store {
   apiProject() {
     const p = JSON.parse(this.snapshot());
     delete p.floor_plan;
-    if (p.measurements && p.measurements.length) p.version = 2;
+    if (p.measurements && p.measurements.length) p.version = Math.max(p.version || 1, 2);
     return p;
   }
 

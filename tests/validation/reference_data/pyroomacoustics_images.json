@@ -1,0 +1,147 @@
+{
+ "tool": "pyroomacoustics",
+ "tool_function": "pra.ShoeBox(...).image_source_model(); room.sources[0].images",
+ "versions": {
+  "pyroomacoustics": "0.10.1",
+  "numpy": "2.5.4"
+ },
+ "convention": "Fuentes imagen de primer orden de una sala rectangular [0, Lx] x [0, Ly] x [0, Lz].  'position' es la salida de pyroomacoustics; 'distance_to_receivers_m' es la distancia euclidea imagen-receptor calculada en este script a partir de esa posicion.",
+ "scenarios": [
+  {
+   "room_m": [
+    60.0,
+    80.0,
+    40.0
+   ],
+   "source": [
+    10.0,
+    20.0,
+    25.0
+   ],
+   "receivers": [
+    [
+     30.0,
+     50.0,
+     1.5
+    ],
+    [
+     45.0,
+     10.0,
+     3.0
+    ],
+    [
+     5.0,
+     70.0,
+     10.0
+    ]
+   ],
+   "images": {
+    "floor_z0": {
+     "position": [
+      10.0,
+      20.0,
+      -25.0
+     ],
+     "distance_to_receivers_m": [
+      44.746508243660756,
+      45.92385001282014,
+      61.237243569579455
+     ]
+    },
+    "wall_x_max": {
+     "position": [
+      110.0,
+      20.0,
+      25.0
+     ],
+     "distance_to_receivers_m": [
+      88.61292230820514,
+      69.34695379034324,
+      117.26039399558574
+     ]
+    },
+    "wall_y_max": {
+     "position": [
+      10.0,
+      140.0,
+      25.0
+     ],
+     "distance_to_receivers_m": [
+      95.1433129547211,
+      136.4148085803004,
+      71.76350047203663
+     ]
+    }
+   },
+   "visibility_all_true": true
+  },
+  {
+   "room_m": [
+    35.0,
+    22.0,
+    50.0
+   ],
+   "source": [
+    12.5,
+    3.0,
+    8.0
+   ],
+   "receivers": [
+    [
+     30.0,
+     20.0,
+     1.5
+    ],
+    [
+     1.0,
+     1.0,
+     1.0
+    ],
+    [
+     20.0,
+     11.0,
+     30.0
+    ]
+   ],
+   "images": {
+    "floor_z0": {
+     "position": [
+      12.5,
+      3.0,
+      -8.0
+     ],
+     "distance_to_receivers_m": [
+      26.182054923172092,
+      14.739402972983676,
+      39.5506005011302
+     ]
+    },
+    "wall_x_max": {
+     "position": [
+      57.5,
+      3.0,
+      8.0
+     ],
+     "distance_to_receivers_m": [
+      32.977264895682296,
+      56.967095765889276,
+      44.206899913927465
+     ]
+    },
+    "wall_y_max": {
+     "position": [
+      12.5,
+      41.0,
+      8.0
+     ],
+     "distance_to_receivers_m": [
+      28.098042636454235,
+      42.20485754033533,
+      37.95062581829185
+     ]
+    }
+   },
+   "visibility_all_true": true
+  }
+ ]
+}

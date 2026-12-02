@@ -12,7 +12,10 @@ import { View3D } from "./view3d.js";
 
 const $ = (id) => document.getElementById(id);
 const store = new Store();
-const SVG_METRICS = new Set(["rx_power", "best_server", "delay_spread", "sinr", "interference"]);
+const SVG_METRICS = new Set([
+  "rx_power", "path_loss", "best_server", "delay_spread", "angular_spread",
+  "sinr", "interference", "wifi_rate", "wifi_mcs", "wifi_contention",
+]);
 const TOOL_HINTS = {
   select: "Clic: seleccionar · arrastrar: mover · arrastra un vértice para editarlo · Supr: eliminar",
   pan: "Arrastra para desplazar la vista · rueda: zoom",
@@ -33,6 +36,7 @@ let view3d;
 let running = false;
 let probeSeq = 0;
 let probeTimer = null;
+let probeAbort = null;
 let rebuild3dPending = false;
 
 const app = {
@@ -60,7 +64,6 @@ const app = {
     for (const b of document.querySelectorAll("[data-view]")) b.classList.toggle("active", b.dataset.view === mode);
     requestAnimationFrame(() => {
       view2d.resize();
-      view2d.fit();
       view3d.setVisible(mode !== "2d");
     });
   },
@@ -100,11 +103,13 @@ const app = {
       s.diffraction && s.mixed_interactions && "reflexión + difracción",
     ].filter(Boolean);
     $("busy-text").textContent = slow.length ? `Simulando (con ${slow.join(", ")}: puede tardar)…` : "Simulando…";
+    const epoch = store.projectEpoch;
     const revision = store.revision;
     const simKey = store.simulationKey();
     const snapshot = store.apiProject();
     try {
       const payload = await api.simulate(snapshot);
+      if (epoch !== store.projectEpoch) return;
       const result = decodeResult(payload);
       result.revision = revision;
       result.simKey = simKey;
@@ -124,9 +129,9 @@ const app = {
           + ")." : "."));
       for (const w of rep.warnings || []) store.addLog("warn", w);
       if (rep.warnings && rep.warnings.length) app.notify("warn", `${rep.warnings.length} aviso(s) del modelo: mira la pestaña Mensajes.`);
-      if (store.project.measurements.length) await app.compareMeasurements({ quiet: true });
+      if (epoch === store.projectEpoch && store.project.measurements.length) await app.compareMeasurements({ quiet: true });
     } catch (error) {
-      app.notify("error", error.message, { modal: true });
+      if (epoch === store.projectEpoch) app.notify("error", error.message, { modal: true });
     } finally {
       running = false;
       $("run-button").disabled = false;
@@ -134,25 +139,30 @@ const app = {
     }
   },
 
-  setProbe(point) {
+  setProbe(point, delay = 0) {
     const z = store.project.area.rx_height_m;
     store.probe = { point: [point[0], point[1], z], data: store.probe && store.probe.data, loading: true };
     store.emit("probe");
-    app.refreshProbe(0);
+    app.refreshProbe(delay);
   },
 
   refreshProbe(delay = 120) {
     if (!store.probe) return;
     clearTimeout(probeTimer);
     probeTimer = setTimeout(async () => {
+      if (!store.probe) return;
+      if (probeAbort) probeAbort.abort();
+      probeAbort = new AbortController();
+      const { signal } = probeAbort;
       const seq = ++probeSeq;
+      const epoch = store.projectEpoch;
       const point = store.probe.point.slice(0, 2);
       try {
-        const data = await api.probe(store.apiProject(), point);
-        if (seq !== probeSeq || !store.probe) return;
+        const data = await api.probe(store.apiProject(), point, signal);
+        if (seq !== probeSeq || epoch !== store.projectEpoch || !store.probe) return;
         store.probe = { point: data.point, data, loading: false };
       } catch (error) {
-        if (seq !== probeSeq || !store.probe) return;
+        if ((error && error.name === "AbortError") || seq !== probeSeq || epoch !== store.projectEpoch || !store.probe) return;
         store.probe = { point: store.probe.point, data: null, error: error.message };
       }
       store.view.hoverRay = null;
@@ -200,15 +210,17 @@ const app = {
       let img = await loadImage(dataUrl);
       let note = "";
       const side = Math.max(img.naturalWidth, img.naturalHeight);
-      if (side > MAX_PLAN_SIDE_PX) {
-        const k = MAX_PLAN_SIDE_PX / side;
+      const supportedMime = /^data:image\/(png|jpeg|webp|gif);base64,/i.test(dataUrl);
+      if (side > MAX_PLAN_SIDE_PX || !supportedMime) {
+        const k = side > MAX_PLAN_SIDE_PX ? (MAX_PLAN_SIDE_PX / side) : 1;
         const canvas = document.createElement("canvas");
-        canvas.width = Math.round(img.naturalWidth * k);
-        canvas.height = Math.round(img.naturalHeight * k);
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * k));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * k));
         canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
         dataUrl = canvas.toDataURL(file.type === "image/jpeg" ? "image/jpeg" : "image/png", 0.92);
         img = await loadImage(dataUrl);
-        note = ` (reducida de ${side} a ${MAX_PLAN_SIDE_PX} px en su lado mayor)`;
+        if (side > MAX_PLAN_SIDE_PX) note = ` (reducida de ${side} a ${MAX_PLAN_SIDE_PX} px en su lado mayor)`;
+        else note = " (convertida a PNG)";
       }
       if (dataUrl.length > MAX_PLAN_CHARS) throw new Error(`la imagen ocupa ${(dataUrl.length / 1e6).toFixed(1)} MB; el máximo es ${MAX_PLAN_CHARS / 1e6} MB`);
       const token = store.internImage(dataUrl);
@@ -743,7 +755,8 @@ function exportResult(what) {
   if (store.outdated) app.notify("warn", "Se exporta la última predicción: el proyecto cambió después.");
   let target = what;
   if (what === "svg") {
-    const metric = SVG_METRICS.has(store.view.metric) ? store.view.metric : "rx_power";
+    const allowed = store.info && Array.isArray(store.info.svg_metrics) ? new Set(store.info.svg_metrics) : SVG_METRICS;
+    const metric = allowed.has(store.view.metric) ? store.view.metric : "rx_power";
     if (metric !== store.view.metric) app.notify("warn", `El SVG no tiene "${METRICS[store.view.metric].label}": se exporta la potencia recibida.`);
     target = `svg-${metric}`;
   }
@@ -954,6 +967,7 @@ function onKey(e) {
     else store.select(null);
     return;
   }
+  if (!$("modal").hidden) return;
   if (e.key === "F5" || (ctrl && e.key === "Enter")) { e.preventDefault(); app.run(); return; }
   if (ctrl && e.key.toLowerCase() === "s") { e.preventDefault(); saveProject(); return; }
   if (ctrl && e.key.toLowerCase() === "o") { e.preventDefault(); actions.open(); return; }
@@ -1051,10 +1065,20 @@ async function start() {
     onclick: async () => {
       for (const m of document.querySelectorAll(".menu.open")) m.classList.remove("open");
       if (!confirmDiscard()) return;
-      const { project } = await api.example(ex.id);
-      await loadProject(project, `Ejemplo cargado: ${ex.name}`);
+      try {
+        const { project } = await api.example(ex.id);
+        await loadProject(project, `Ejemplo cargado: ${ex.name}`);
+      } catch (error) {
+        app.notify("error", error.message, { modal: true });
+      }
     } })));
-  const initial = await api.initialProject();
+  let initial;
+  try {
+    initial = await api.initialProject();
+  } catch (error) {
+    showModal("Sin conexión", [el("p", { text: error.message })]);
+    return;
+  }
   const restored = initial.path ? null : Store.restore();
   if (restored) {
     try {

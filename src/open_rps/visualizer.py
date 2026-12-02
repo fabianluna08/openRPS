@@ -200,10 +200,9 @@ class MapVisualizer:
         (equal aspect ratio) with axes in meters, transmitter markers and a legend.
         width_px / height_px are the maximum canvas size: the image is cropped to
         the drawing when the map's aspect ratio leaves part of it unused.
-        metric options: 'rx_power', 'delay_spread', 'sinr', 'interference' (continuous
-        color scale with intermediate values) or 'best_server' (one color per
-        transmitter, color-blind-safe Okabe-Ito palette; from the 9th transmitter on
-        they share a gray "Other").
+        metric options: 'rx_power', 'path_loss', 'best_server', 'delay_spread',
+        'angular_spread', 'sinr', 'interference', 'wifi_rate', 'wifi_mcs',
+        'wifi_contention'.
         'sinr' / 'interference' draw the maps stored by ``result.compute_sinr()``; if
         it was not called they are computed with its default noise settings
         (noise figure 7 dB, 20 MHz), without modifying the result.
@@ -227,6 +226,13 @@ class MapVisualizer:
             max_v = float(np.max(valid)) if valid.size else 1.0
             title = "Received Power (P_r) Coverage Map"
             unit = "dBm"
+        elif metric == "path_loss":
+            data = np.asarray(result.best_server_path_loss_db(), dtype=float)
+            valid = _finite(data)
+            min_v = float(np.min(valid)) if valid.size else 0.0
+            max_v = float(np.max(valid)) if valid.size else 1.0
+            title = "Best Server Path Loss Map"
+            unit = "dB"
         elif metric == "delay_spread":
             data = np.asarray(result.rms_delay_spread_ns, dtype=float)
             valid = _finite(data)
@@ -234,6 +240,13 @@ class MapVisualizer:
             max_v = float(np.max(valid)) if valid.size else 1.0
             title = "RMS Delay Spread (sigma_tau) Map"
             unit = "ns"
+        elif metric == "angular_spread":
+            data = np.asarray(result.angular_spread_bs_phi, dtype=float)
+            valid = _finite(data)
+            min_v = 0.0
+            max_v = float(np.max(valid)) if valid.size else 1.0
+            title = "Angular Spread (sigma_phi) Map"
+            unit = "deg"
         elif metric in ("sinr", "interference"):
             if result.sinr_db is not None and result.interference_plus_noise_dbm is not None:
                 sinr, i_plus_n = result.sinr_db, result.interference_plus_noise_dbm
@@ -245,21 +258,57 @@ class MapVisualizer:
             max_v = float(np.max(valid)) if valid.size else 1.0
             title = "SINR of the Best Server Map" if metric == "sinr" else "Interference + Noise (I + N) Map"
             unit = "dB" if metric == "sinr" else "dBm"
+        elif metric == "wifi_rate":
+            if result.wifi_rate_mbps is None:
+                raise ValueError("wifi_rate map requires result.compute_wifi() first")
+            data = np.asarray(result.wifi_rate_mbps, dtype=float)
+            valid = _finite(data)
+            min_v = 0.0
+            max_v = float(np.max(valid)) if valid.size else 1.0
+            title = "Wi-Fi PHY Data Rate Map"
+            unit = "Mbit/s"
+        elif metric == "wifi_mcs":
+            if result.wifi_mcs is None:
+                raise ValueError("wifi_mcs map requires result.compute_wifi() first")
+            data = np.asarray(result.wifi_mcs, dtype=float)
+            valid = _finite(data)
+            min_v = float(np.min(valid)) if valid.size else -1.0
+            max_v = float(np.max(valid)) if valid.size else 11.0
+            title = "Wi-Fi MCS Map"
+            unit = "MCS"
+        elif metric == "wifi_contention":
+            if result.wifi_contention is None:
+                raise ValueError("wifi_contention map requires result.compute_wifi() first")
+            data = np.asarray(result.wifi_contention, dtype=float)
+            valid = _finite(data)
+            min_v = 0.0
+            max_v = float(np.max(valid)) if valid.size else 1.0
+            title = "Wi-Fi Co-Channel Contention Map"
+            unit = "APs"
         elif categorical:
             data = np.asarray(result.best_server_id)
             title = "Best Serving Cell Map"
             unit = ""
         else:
-            raise ValueError("metric must be 'rx_power', 'delay_spread', 'sinr', 'interference' "
-                             f"or 'best_server', got {metric!r}")
+            raise ValueError("metric must be 'rx_power', 'path_loss', 'best_server', 'delay_spread', "
+                             "'angular_spread', 'sinr', 'interference', 'wifi_rate', 'wifi_mcs' or "
+                             f"'wifi_contention', got {metric!r}")
 
         ny, nx = data.shape
+        if ny == 0 or nx == 0:
+            raise ValueError("cannot export SVG of an empty grid")
         x_coords = np.asarray(result.x_coords, dtype=float)
         y_coords = np.asarray(result.y_coords, dtype=float)
+        if len(x_coords) != nx or len(y_coords) != ny:
+            raise ValueError("grid coordinates do not match data shape")
 
         # --- Geometry: cells are centered on the grid coordinates; equal scale on both axes ---
         dx = float(x_coords[1] - x_coords[0]) if nx > 1 else (float(y_coords[1] - y_coords[0]) if ny > 1 else 1.0)
+        if not (math.isfinite(dx) and dx > 0.0):
+            dx = 1.0
         dy = float(y_coords[1] - y_coords[0]) if ny > 1 else dx
+        if not (math.isfinite(dy) and dy > 0.0):
+            dy = dx
         x0, x1 = float(x_coords[0]) - dx / 2.0, float(x_coords[-1]) + dx / 2.0
         y0, y1 = float(y_coords[0]) - dy / 2.0, float(y_coords[-1]) + dy / 2.0
 
@@ -298,8 +347,11 @@ class MapVisualizer:
             lookup = {tx_id: server_color(tx_id) for tx_id in tx_ids}
             has_data = np.isin(data, tx_ids) if tx_ids else np.zeros(data.shape, dtype=bool)
         else:
-            if max_v - min_v < 1e-12:      # constant field: center it on the scale
-                min_v, max_v = min_v - 0.5, max_v + 0.5
+            if max_v - min_v < 1e-12:      # constant field: center it on the scale (avoid negative ticks on >=0 metrics)
+                if metric in ("delay_spread", "angular_spread", "wifi_rate", "wifi_contention") and min_v == 0.0:
+                    min_v, max_v = 0.0, 1.0
+                else:
+                    min_v, max_v = min_v - 0.5, max_v + 0.5
             has_data = np.isfinite(data)
 
         # --- Cells (pixel edges shared between neighbours, no anti-aliasing seams) ---

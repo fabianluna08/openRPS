@@ -14,6 +14,8 @@ export class View3D {
     this.app = app;
     this.visible = false;
     this.ok = false;
+    this.sceneDirty = false;
+    this.raysDirty = false;
     this.layerKey = null;
     this.layerRef = null;
     try {
@@ -61,6 +63,8 @@ export class View3D {
     if (!this.ok) return;
     if (visible) {
       this.resize();
+      if (this.sceneDirty) this.rebuildScene();
+      else if (this.raysDirty) this.updateRays();
       if (this.needsFit) this.fitCamera();
       this.requestRender();
     }
@@ -133,6 +137,9 @@ export class View3D {
   // ----- contenido
   rebuildScene() {
     if (!this.ok || !this.store.project) return;
+    if (!this.visible) { this.sceneDirty = true; return; }
+    this.sceneDirty = false;
+    this.raysDirty = false;
     disposeGroup(this.sceneGroup);
     const p = this.store.project;
     const v = this.store.view;
@@ -283,6 +290,8 @@ export class View3D {
 
   updateRays() {
     if (!this.ok) return;
+    if (!this.visible) { this.raysDirty = true; return; }
+    this.raysDirty = false;
     disposeGroup(this.rayGroup);
     const probe = this.store.probe;
     if (!probe) { this.requestRender(); return; }
@@ -431,7 +440,7 @@ function disposeGroup(group) {
   for (const child of [...group.children]) {
     group.remove(child);
     child.traverse((obj) => {
-      if (obj.geometry) obj.geometry.dispose();
+      if (obj.geometry && !obj.isSprite) obj.geometry.dispose();
       if (obj.material) {
         const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
         for (const m of materials) {

@@ -62,12 +62,19 @@ export function slabLossDb(epsR, sigma, f, d) {
   const r = div([1 - nr, -ni], [1 + nr, ni]);
   const r2 = mul(r, r);
   const k = (2 * Math.PI * f * d) / C0;
+  if (k * ni < -300) {
+    const oneMinusR2 = Math.hypot(1 - r2[0], -r2[1]);
+    if (oneMinusR2 <= 0) return Infinity;
+    return Math.max(0, -20 * (Math.log10(oneMinusR2) + (k * ni) * Math.LOG10E));
+  }
   const mag = Math.exp(k * ni);
   const e = [mag * Math.cos(k * nr), -mag * Math.sin(k * nr)];   // exp(-j q)
   const num = mul([1 - r2[0], -r2[1]], e);
   const r2e2 = mul(r2, mul(e, e));
   const t = div(num, [1 - r2e2[0], -r2e2[1]]);
-  return Math.max(0, -20 * Math.log10(Math.hypot(t[0], t[1])));
+  const magT = Math.hypot(t[0], t[1]);
+  if (magT <= 0) return Infinity;
+  return Math.max(0, -20 * Math.log10(magT));
 }
 
 // Pérdida por cruce de un material: null si no tapa, Infinity si es opaco

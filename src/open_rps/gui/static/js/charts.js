@@ -613,9 +613,13 @@ function probeWifi(store, w) {
     ["Interferencia + ruido", `${fmt(num(w.interference_plus_noise_dbm), 1)} dBm (ruido ${fmt(num(w.noise_dbm), 1)} dBm)`]];
   if (w.standard) {
     const mcs = num(w.mcs);
-    rows.push(["MCS", mcs < 0 ? "ninguna: el SINR no alcanza ni MCS 0" : `MCS ${mcs} · ${w.streams} flujo(s) · ${w.standard === "ax" ? "802.11ax" : w.standard === "ac" ? "802.11ac" : "802.11n"}`],
+    const contentionKnown = w.contention !== null && w.contention !== undefined && isFinite(num(w.contention));
+    const mcsText = !isFinite(mcs) ? "sin datos (AP cercano dentro de la distancia mínima)"
+      : mcs < 0 ? "ninguna: el SINR no alcanza ni MCS 0"
+      : `MCS ${mcs} · ${w.streams} flujo(s) · ${w.standard === "ax" ? "802.11ax" : w.standard === "ac" ? "802.11ac" : "802.11n"}`;
+    rows.push(["MCS", mcsText],
       ["Tasa PHY", `${fmt(num(w.rate_mbps), 1)} Mbit/s`],
-      ["AP que comparten el canal", `${w.contention} (por arriba del umbral CCA)`]);
+      ["AP que comparten el canal", contentionKnown ? `${w.contention} (por arriba del umbral CCA)` : "sin datos"]);
   }
   box.append(simpleTable(rows));
   if (w.interferers && w.interferers.length) {

@@ -56,14 +56,21 @@ class Measurement:
     def validate(self, what: str = "medición"):
         for name in ("x", "y", "rssi_dbm"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            try:
+                fval = None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
+            except OverflowError:
+                fval = None
+            if fval is None or not math.isfinite(fval):
                 raise MeasurementError(f"{what}.{name}: debe ser un número finito, se recibió {value!r}")
-            setattr(self, name, float(value))
+            setattr(self, name, fval)
         if self.z is not None:
-            if isinstance(self.z, bool) or not isinstance(self.z, (int, float)) or not math.isfinite(self.z) \
-                    or self.z < 0:
+            try:
+                fz = None if isinstance(self.z, bool) or not isinstance(self.z, (int, float)) else float(self.z)
+            except OverflowError:
+                fz = None
+            if fz is None or not math.isfinite(fz) or fz < 0:
                 raise MeasurementError(f"{what}.z: debe ser null o un número >= 0, se recibió {self.z!r}")
-            self.z = float(self.z)
+            self.z = fz
         if self.tx_id is not None and (isinstance(self.tx_id, bool) or not isinstance(self.tx_id, int)
                                        or self.tx_id < 0):
             raise MeasurementError(f"{what}.tx_id: debe ser null o un entero >= 0, se recibió {self.tx_id!r}")
@@ -119,13 +126,13 @@ def read_csv(source, transmitters: Sequence[Any] = ()) -> List[Measurement]:
     """
     if hasattr(source, "read"):
         text = source.read()
-    elif isinstance(source, (bytes, bytearray)) or (isinstance(source, str) and "\n" in source):
+    elif isinstance(source, (bytes, bytearray)) or (isinstance(source, str) and ("\n" in source or "\r" in source)):
         text = source
     else:
         with open(source, encoding="utf-8-sig", newline="") as f:
             text = f.read()
-    if isinstance(text, bytes):
-        text = text.decode("utf-8-sig")
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8-sig")
     text = text.lstrip("﻿")
     lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     if len(lines) < 2:
@@ -174,8 +181,13 @@ def read_csv(source, transmitters: Sequence[Any] = ()) -> List[Measurement]:
                 m.tx_id = by_name[_plain(tx)]
             else:
                 try:
-                    m.tx_id = int(_to_float(tx, decimal_comma, f"{what}, tx"))
-                except MeasurementError:
+                    tx_num = _to_float(tx, decimal_comma, f"{what}, tx")
+                    if not tx_num.is_integer():
+                        raise MeasurementError(f"{what}: tx_id debe ser un entero, se recibió {tx!r}")
+                    m.tx_id = int(tx_num)
+                except MeasurementError as err:
+                    if "tx_id debe ser un entero" in str(err):
+                        raise
                     raise MeasurementError(f"{what}: no hay ningún transmisor llamado {tx!r}") from None
                 if known_ids and m.tx_id not in known_ids:
                     raise MeasurementError(f"{what}: no hay ningún transmisor con tx_id {m.tx_id}")
@@ -232,7 +244,8 @@ def predict_points(project, points, sim=None) -> np.ndarray:
                     else:
                         pl[sel] = [model.path_loss(distance_m=float(d), **kwargs) for d in distance[sel]]
             if not tx.is_isotropic:
-                phi = np.degrees(np.arctan2(pts[:, 1] - tx.y, pts[:, 0] - tx.x))
+                phi = np.where(ground < 1e-9, tx.azimuth_deg,
+                               np.degrees(np.arctan2(pts[:, 1] - tx.y, pts[:, 0] - tx.x)))
                 theta = np.degrees(np.arctan2(pts[:, 2] - tx.z, np.maximum(1e-6, ground)))
                 pl = pl - tx.pattern_gain_db(phi, theta)
             if project.wall_losses:
@@ -518,10 +531,9 @@ def calibrate(project, measurements: Optional[Sequence[Measurement]] = None, mat
     usable = np.isfinite(value0)
     measured = np.array([m.rssi_dbm for m in ms])[usable]
     n_use = int(usable.sum())
-    if n_use < MIN_POINTS_PER_PARAMETER * len(params) + 1:
-        raise MeasurementError(f"calibración: hay {n_use} puntos utilizables para {len(params)} parámetro(s); "
-                               f"hacen falta al menos {MIN_POINTS_PER_PARAMETER * len(params) + 1}. "
-                               "Mide más puntos o ajusta menos parámetros")
+    if n_use == 0:
+        raise MeasurementError(f"calibración: hay 0 puntos utilizables para {len(params)} parámetro(s); "
+                               "revisa que los puntos tengan señal finita y no estén demasiado cerca de la antena")
 
     theta0 = np.array([p.before for p in params], dtype=float)
     lo = np.array([{"material": MATERIAL_LOSS_BOUNDS_DB, "tx_power": TX_OFFSET_BOUNDS_DB,
@@ -536,7 +548,7 @@ def calibrate(project, measurements: Optional[Sequence[Measurement]] = None, mat
         value, rows = _attribute(pred, tx_index, offsets_vector(theta[n_nl:]))
         r = value[usable] - measured
         # A point that lost its signal on the way (should not happen with finite losses) weighs a lot but finitely
-        r = np.where(np.isfinite(r), r, 100.0)
+        r = np.where(np.isfinite(r), r, np.where(np.isneginf(value[usable]), -100.0, 100.0))
         return r, rows[usable]
 
     def cost(theta):
@@ -568,6 +580,11 @@ def calibrate(project, measurements: Optional[Sequence[Measurement]] = None, mat
     if not active.any():
         raise MeasurementError("calibración: ningún parámetro depende de al menos "
                                f"{MIN_DEPENDENT_POINTS} puntos medidos")
+    n_active = int(active.sum())
+    if n_use < MIN_POINTS_PER_PARAMETER * n_active + 1:
+        raise MeasurementError(f"calibración: hay {n_use} puntos utilizables para {n_active} parámetro(s); "
+                               f"hacen falta al menos {MIN_POINTS_PER_PARAMETER * n_active + 1}. "
+                               "Mide más puntos o ajusta menos parámetros")
     current = cost(theta)
     lam = 1e-3
     iterations = 0
@@ -585,9 +602,8 @@ def calibrate(project, measurements: Optional[Sequence[Measurement]] = None, mat
             except np.linalg.LinAlgError:
                 lam *= 10.0
                 continue
-            delta = np.zeros(len(params))
-            delta[active] = step
-            trial = np.clip(theta + delta, lo, hi)
+            trial = theta.copy()
+            trial[active] = np.clip(theta[active] + step, lo[active], hi[active])
             trial_cost = cost(trial)
             if trial_cost < current - 1e-12:
                 step_size = float(np.max(np.abs(trial - theta)))

@@ -1,15 +1,17 @@
 // Comunicación con el servidor local (open_rps/gui/server.py).
 
-async function request(path, body) {
-  const options = body === undefined ? {} : {
+async function request(path, body, signal) {
+  const options = body === undefined ? (signal ? { signal } : {}) : {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   };
   let response;
   try {
     response = await fetch(path, options);
   } catch (error) {
+    if (error && error.name === "AbortError") throw error;
     throw new Error("No hay conexión con el servidor de OpenRPS. ¿Sigue abierta la consola de open-rps-gui?");
   }
   let data;
@@ -28,7 +30,7 @@ export const api = {
   example: (name) => request(`/api/example/${encodeURIComponent(name)}`),
   validate: (project) => request("/api/validate", { project }),
   simulate: (project) => request("/api/simulate", { project }),
-  probe: (project, point) => request("/api/probe", { project, point }),
+  probe: (project, point, signal) => request("/api/probe", { project, point }, signal),
   parseMeasurements: (project, csv) => request("/api/measurements/parse", { project, csv }),
   compare: (project) => request("/api/compare", { project }),
   calibrate: (project, options) => request("/api/calibrate", { project, options }),

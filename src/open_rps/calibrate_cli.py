@@ -91,7 +91,7 @@ def main(argv=None) -> int:
                                      "" if p.predicted_dbm != p.predicted_dbm else round(p.predicted_dbm, 3),
                                      "" if p.error_db != p.error_db else round(p.error_db, 3), p.status, p.label])
             print(f"Errores por punto guardados en {args.errors}")
-    except (ProjectError, MeasurementError, OSError) as error:
+    except (ProjectError, MeasurementError, OSError, ValueError, TypeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0

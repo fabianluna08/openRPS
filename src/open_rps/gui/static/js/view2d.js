@@ -739,7 +739,7 @@ export class View2D {
     } else if (d.kind === "measure") {
       this.measure.b = this.snapPoint(w, e);
     } else if (d.kind === "probe") {
-      this.app.setProbe(this.snapPoint(w, e));
+      this.app.setProbe(this.snapPoint(w, e), 70);
     }
     this.request();
   }
@@ -949,6 +949,21 @@ export class View2D {
   }
 
   cancelDraft() {
+    const d = this.drag;
+    if (d && (d.kind === "move" || d.kind === "vertex") && d.moved) {
+      let invalid = false;
+      if (d.kind === "vertex" && d.handle.type === "building") {
+        const b = this.store.building(d.handle.id);
+        invalid = !!(b && !isSimplePolygon(b.footprint));
+      }
+      if (invalid) {
+        this.store.undo();
+        this.store.redoStack = [];
+        this.app.notify("error", "Ese vértice haría que el polígono se cruzara consigo mismo: se deshizo el cambio.");
+      } else {
+        this.store.endLive();
+      }
+    }
     this.draft = null;
     this.measure = null;
     this.planScale = null;

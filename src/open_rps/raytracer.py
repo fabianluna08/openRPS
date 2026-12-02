@@ -809,9 +809,19 @@ class RayTracer:
         box = refl.bounds
         if box is None or not all(np.isfinite(box)):
             return None
-        fractions = (1.0 / 6.0, 0.5, 5.0 / 6.0)
+
+        def _axis_fractions(lo: float, hi: float) -> Tuple[float, ...]:
+            span = abs(hi - lo)
+            if span < 1e-9:
+                return (0.5,)
+            k = max(3, min(7, int(math.ceil(span / 4.0)) + 1))
+            return tuple((i + 0.5) / k for i in range(k))
+
+        fx_s = _axis_fractions(box[0], box[1])
+        fy_s = _axis_fractions(box[2], box[3])
+        fz_s = _axis_fractions(box[4], box[5])
         grid = np.array([[box[0] + (box[1] - box[0]) * fx, box[2] + (box[3] - box[2]) * fy,
-                          box[4] + (box[5] - box[4]) * fz] for fx in fractions for fy in fractions for fz in fractions])
+                          box[4] + (box[5] - box[4]) * fz] for fx in fx_s for fy in fy_s for fz in fz_s])
         grid = grid - refl.signed_distance(grid)[:, None] * refl.normal
         grid = grid[refl.contains(grid)]
         if not len(grid):
@@ -820,7 +830,8 @@ class RayTracer:
 
     @staticmethod
     def _edge_samples(edge: DiffractionEdge) -> np.ndarray:
-        return edge.start + np.array([0.02, 0.25, 0.5, 0.75, 0.98])[:, None] * (edge.end - edge.start)
+        n = max(5, min(25, int(math.ceil(edge.length / 2.0)) + 1))
+        return edge.start + np.linspace(0.02, 0.98, n)[:, None] * (edge.end - edge.start)
 
     def _opaque_walls(self) -> List[PlanarReflector]:
         return [r for r in self.reflectors if r.transmission_loss_db is not None and np.isinf(r.transmission_loss_db)]
@@ -1096,7 +1107,8 @@ class RayTracer:
         if not specs:
             return []
         tx_p = np.array([tx.x, tx.y, tx.z], dtype=float)
-        key = (tx_p.tobytes(), self._scene_key(), self.max_reflections, self.max_diffractions, self.mixed_interactions)
+        key = (tx_p.tobytes(), float(tx.frequency_hz), self._scene_key(),
+               self.max_reflections, self.max_diffractions, self.mixed_interactions)
         if self._active_cache[0] == key:
             return self._active_cache[1]
         tol = OBSTRUCTION_TOL_M
@@ -1410,7 +1422,10 @@ class RayTracer:
         tx_phi, tx_theta = _angles_deg(tx_p, first_point)
         rx_phi, rx_theta = _angles_deg(rx, last_point)
         if not tx.is_isotropic:
-            amp = amp * self._pattern_factor(tx, tx_phi, tx_theta)
+            d_tx = first_point - tx_p
+            tx_dist2d = np.hypot(d_tx[..., 0], d_tx[..., 1])
+            pat_phi = np.where(tx_dist2d < 1e-9, tx.azimuth_deg, tx_phi)
+            amp = amp * self._pattern_factor(tx, pat_phi, tx_theta)
         loss = np.zeros(len(idx))
         if obstacles:
             loss = self._polyline_obstruction(obstacles, idx, [tx_p] + vertices + [rx], bend_owns)
@@ -1518,7 +1533,7 @@ class RayTracer:
         phi_out = np.minimum(phi_out, ext)
         distance_parameter = s_in * s_out * sin_beta0 ** 2 / (s_in + s_out)
         r0, rn = edge.face_coefficients(phi_in, phi_out, frequency_hz)
-        if grazing_leg is not None:
+        if grazing_leg is not None and (edge.polarization == "hard" or edge.isb_scale == 1.0):
             leg = phi_in if grazing_leg == "in" else phi_out
             pec = -1.0 if edge.polarization == "soft" else 1.0
             r0 = np.where(leg < 1e-6, pec, r0)
@@ -1808,7 +1823,7 @@ class RayTracer:
             v[zone] for v in (idx, rx, q1, q2, phi_q2, phi_q1, r_rx, phi_rx, l1, l2, l3))
         d_1 = self._utd(e1, phi_t, phi_q2, k, l1, l2, r_t / l1, tx.frequency_hz, grazing_leg="out")
         d_2 = self._utd(e2, phi_q1, phi_rx, k, l2, l3, r_rx / l3, tx.frequency_hz, grazing_leg="in")
-        grazing = (phi_q1 < 1e-6) | (phi_q1 > e2.exterior_angle - 1e-6)
+        grazing = along_i[zone] & along_j[zone]
         d_2 = np.where(grazing, 0.5 * d_2, d_2)
         total = l1 + l2 + l3
         amp = amp_1m * d_1 * d_2 / np.sqrt(l1 * l2 * l3 * total) * np.exp(-1j * k * total)
@@ -1856,7 +1871,8 @@ class RayTracer:
             tx_phi, tx_theta = self._calc_angles(tx_p, rx_p)
             rx_phi, rx_theta = self._calc_angles(rx_p, tx_p)
             if sector:
-                mag_direct *= self._pattern_factor(tx, tx_phi, tx_theta)
+                pat_phi = tx.azimuth_deg if math.hypot(rx_p[0] - tx_p[0], rx_p[1] - tx_p[1]) < 1e-9 else tx_phi
+                mag_direct *= self._pattern_factor(tx, pat_phi, tx_theta)
             loss_direct = self._path_loss_db(obstacles, tx_xyz, rx_xyz) if obstacles else 0.0
             if loss_direct > 0.0:
                 mag_direct = self._attenuate(mag_direct, loss_direct)
@@ -1900,7 +1916,9 @@ class RayTracer:
             tx_phi_g, tx_theta_g = self._calc_angles(tx_p, rx_image_ground)
             rx_phi_g, rx_theta_g = self._calc_angles(rx_p, tx_image_ground)
             if sector:
-                mag_ground *= self._pattern_factor(tx, tx_phi_g, tx_theta_g)
+                pat_phi_g = (tx.azimuth_deg if math.hypot(rx_image_ground[0] - tx_p[0], rx_image_ground[1] - tx_p[1]) < 1e-9
+                             else tx_phi_g)
+                mag_ground *= self._pattern_factor(tx, pat_phi_g, tx_theta_g)
             loss_ground = 0.0
             # Bounce point of the ray: Tx -> bounce point -> Rx
             t_bounce = tx.z / (tx.z + rx_p[2])
@@ -1955,7 +1973,9 @@ class RayTracer:
             tx_phi_w, tx_theta_w = self._calc_angles(tx_p, p_wall_hit)
             rx_phi_w, rx_theta_w = self._calc_angles(rx_p, p_wall_hit)
             if sector:
-                mag_wall *= self._pattern_factor(tx, tx_phi_w, tx_theta_w)
+                pat_phi_w = (tx.azimuth_deg if math.hypot(p_wall_hit[0] - tx_p[0], p_wall_hit[1] - tx_p[1]) < 1e-9
+                             else tx_phi_w)
+                mag_wall *= self._pattern_factor(tx, pat_phi_w, tx_theta_w)
             loss_wall = 0.0
             if obstacles:
                 # Both legs, Tx -> reflection point -> Rx, against every *other* wall
@@ -2077,7 +2097,10 @@ class RayTracer:
             with np.errstate(divide="ignore", invalid="ignore"):
                 amp = (amp_1m / dist) * coeff * np.exp(-1j * k * dist)
                 if sector:
-                    amp = amp * self._pattern_factor(tx, tx_phi, tx_theta)
+                    d_tx = tx_target - tx_p
+                    tx_dist2d = np.hypot(d_tx[..., 0], d_tx[..., 1])
+                    pat_phi = np.where(tx_dist2d < 1e-9, tx.azimuth_deg, tx_phi)
+                    amp = amp * self._pattern_factor(tx, pat_phi, tx_theta)
                 if obstacles:
                     loss_db[idx] = loss = obstruction(ok, via, own)
                     if loss.any():

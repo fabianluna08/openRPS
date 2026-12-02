@@ -185,13 +185,18 @@ def utd_coefficient(phi, phi_prime, n: float, k: float, L, sin_beta0, r0=-1.0, r
     """
     phi = np.array(phi, dtype=float, copy=True)
     phi_p = np.asarray(phi_prime, dtype=float)
-    # Nudge the observation angle off the shadow boundaries (see docstring)
+    ext = n * math.pi
+    on_face_0 = np.abs(phi) < _BOUNDARY_TOL
+    on_face_n = np.abs(phi - ext) < _BOUNDARY_TOL
+    # Nudge the observation angle off the shadow boundaries (see docstring), staying inside [0, n*pi]
     for boundary, step in ((math.pi, +1), (-math.pi, -1)):                 # incident shadow boundaries
         at = np.abs((phi - phi_p) - boundary) < _BOUNDARY_TOL
-        phi = np.where(at, phi + step * _BOUNDARY_STEP, phi)
+        eff_step = np.where((on_face_0 & (step < 0)) | (on_face_n & (step > 0)), -step, step)
+        phi = np.where(at, phi + eff_step * _BOUNDARY_STEP, phi)
     for boundary, step in ((math.pi, -1), ((2.0 * n - 1.0) * math.pi, +1)):  # reflection boundaries of faces 0 and n
         at = np.abs((phi + phi_p) - boundary) < _BOUNDARY_TOL
-        phi = np.where(at, phi + step * _BOUNDARY_STEP, phi)
+        eff_step = np.where((on_face_0 & (step < 0)) | (on_face_n & (step > 0)), -step, step)
+        phi = np.where(at, phi + eff_step * _BOUNDARY_STEP, phi)
     kL = k * np.asarray(L, dtype=float)
     beta_m = phi - phi_p
     beta_p = phi + phi_p

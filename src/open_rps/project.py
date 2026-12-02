@@ -63,6 +63,10 @@ PENETRATION_MODELS = ("none", "fixed", "frequency", "opaque")
 HATA_ENVIRONMENTS = ("urban_large", "urban_medium", "suburban", "open")
 # Largest grid accepted by Project.validate (same bound as the CLI)
 MAX_GRID_CELLS = 4_000_000
+MAX_TRANSMITTERS = 500
+MAX_BUILDINGS = 2_000
+MAX_WALLS = 5_000
+MAX_POLYGON_VERTICES = 500
 
 
 class ProjectError(ValueError):
@@ -71,9 +75,11 @@ class ProjectError(ValueError):
 
 def _number(value, what: str, minimum: Optional[float] = None, strict: bool = False,
             allow_inf: bool = False) -> float:
+    if isinstance(value, bool):
+        raise ProjectError(f"{what}: se esperaba un número, se recibió {value!r}")
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ProjectError(f"{what}: se esperaba un número, se recibió {value!r}") from None
     if math.isnan(number) or (math.isinf(number) and not allow_inf):
         raise ProjectError(f"{what}: debe ser un número finito, se recibió {value!r}")
@@ -151,7 +157,13 @@ class Material:
 
     def conductivity(self, frequency_hz: float) -> float:
         """sigma in S/m at ``frequency_hz`` (ITU-R P.2040: c * f_GHz^d)."""
-        return float(self.sigma_c) * (frequency_hz / 1e9) ** float(self.sigma_d)
+        try:
+            sigma = float(self.sigma_c) * (frequency_hz / 1e9) ** float(self.sigma_d)
+        except OverflowError:
+            raise ProjectError(f"material {self.id!r}: conductividad fuera de rango a {frequency_hz:g} Hz") from None
+        if not math.isfinite(sigma):
+            raise ProjectError(f"material {self.id!r}: conductividad no finita a {frequency_hz:g} Hz")
+        return sigma
 
     def penetration_loss_db(self, frequency_hz: float) -> Optional[float]:
         """Loss per crossing in dB at ``frequency_hz``: None (no obstruction), a value >= 0, or inf."""
@@ -207,9 +219,17 @@ def slab_loss_db(eps_r: float, sigma: float, frequency_hz: float, thickness_m: f
     n = cmath.sqrt(eta)                                  # principal branch: Re > 0, Im <= 0
     r2 = ((1.0 - n) / (1.0 + n)) ** 2
     q = 2.0 * math.pi * frequency_hz * thickness_m * n / SPEED_OF_LIGHT
+    if q.imag < -300.0:
+        one_minus_r2 = abs(1.0 - r2)
+        if one_minus_r2 <= 0.0:
+            return float("inf")
+        return max(0.0, -20.0 * (math.log10(one_minus_r2) + q.imag * math.log10(math.e)))
     attenuation = cmath.exp(-1j * q)                     # |.| = exp(Im q) <= 1
     t = (1.0 - r2) * attenuation / (1.0 - r2 * attenuation * attenuation)
-    return max(0.0, -20.0 * math.log10(abs(t)))
+    mag_t = abs(t)
+    if mag_t <= 0.0:
+        return float("inf")
+    return max(0.0, -20.0 * math.log10(mag_t))
 
 
 def default_materials() -> List[Material]:
@@ -244,6 +264,8 @@ def _clean_polygon(points, what: str) -> List[List[float]]:
     """Vertices as [[x, y], ...]: finite, consecutive duplicates and closing vertex removed, >= 3."""
     if not isinstance(points, (list, tuple)):
         raise ProjectError(f"{what}: se esperaba una lista de vértices [x, y]")
+    if len(points) > MAX_POLYGON_VERTICES:
+        raise ProjectError(f"{what}: demasiados vértices ({len(points)}, máximo {MAX_POLYGON_VERTICES})")
     polygon: List[List[float]] = []
     for k, vertex in enumerate(points):
         if not isinstance(vertex, (list, tuple)) or len(vertex) != 2:
@@ -659,8 +681,8 @@ class FloorPlan:
                                f"(máximo {MAX_FLOOR_PLAN_CHARS / 1e6:.0f} MB); redúcela o comprímela")
         for name in ("pixel_width", "pixel_height"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ProjectError(f"plano.{name}: debe ser un entero > 0, se recibió {value!r}")
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0 or value > 100_000:
+                raise ProjectError(f"plano.{name}: debe ser un entero entre 1 y 100000, se recibió {value!r}")
         self.x_m = _number(self.x_m, "plano.x_m")
         self.y_m = _number(self.y_m, "plano.y_m")
         self.width_m = _number(self.width_m, "plano.width_m", 0.0, strict=True)
@@ -738,27 +760,41 @@ class Project:
         if fmt != PROJECT_FORMAT:
             raise ProjectError(f"proyecto: formato {fmt!r} desconocido (se esperaba {PROJECT_FORMAT!r})")
         version = data.get("version", PROJECT_VERSION)
-        if not isinstance(version, int) or version > PROJECT_VERSION:
-            raise ProjectError(f"proyecto: versión {version!r} no soportada (esta versión lee hasta la {PROJECT_VERSION})")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1 or version > PROJECT_VERSION:
+            raise ProjectError(f"proyecto: versión {version!r} no soportada (esta versión lee 1..{PROJECT_VERSION})")
         known = {"format", "version", "name", "description", "area", "settings", "materials",
                  "transmitters", "buildings", "walls", "floor_plan", "measurements"}
         unknown = sorted(set(data) - known)
         if unknown:
             raise ProjectError(f"proyecto: campos desconocidos {', '.join(unknown)}")
+
+        def _list(key: str, default=None):
+            val = data.get(key, default)
+            if not isinstance(val, list):
+                raise ProjectError(f"proyecto.{key}: se esperaba una lista JSON")
+            return val
+
         materials = data.get("materials")
+        if materials is not None and not isinstance(materials, list):
+            raise ProjectError("proyecto.materials: se esperaba una lista JSON")
+        measurements_raw = data.get("measurements")
+        if measurements_raw is not None and not isinstance(measurements_raw, list):
+            raise ProjectError("proyecto.measurements: se esperaba una lista JSON")
+        raw_name = data.get("name")
+        raw_desc = data.get("description")
         project = cls(
-            name=str(data.get("name", "Proyecto OpenRPS")),
-            description=str(data.get("description", "")),
+            name="Proyecto OpenRPS" if raw_name is None else str(raw_name),
+            description="" if raw_desc is None else str(raw_desc),
             area=_from_dict(Area, data.get("area", {}), "area"),
             settings=_from_dict(Settings, data.get("settings", {}), "settings"),
             materials=default_materials() if materials is None
             else [_from_dict(Material, m, "material") for m in materials],
-            transmitters=[_from_dict(TransmitterSpec, t, "transmisor") for t in data.get("transmitters", [])],
-            buildings=[_from_dict(Building, b, "edificio") for b in data.get("buildings", [])],
-            walls=[_from_dict(Wall, w, "muro") for w in data.get("walls", [])],
+            transmitters=[_from_dict(TransmitterSpec, t, "transmisor") for t in _list("transmitters", [])],
+            buildings=[_from_dict(Building, b, "edificio") for b in _list("buildings", [])],
+            walls=[_from_dict(Wall, w, "muro") for w in _list("walls", [])],
             floor_plan=None if data.get("floor_plan") is None else _from_dict(FloorPlan, data["floor_plan"], "plano"),
             measurements=[_from_dict(Measurement, m, f"medición {i + 1}")
-                          for i, m in enumerate(data.get("measurements") or [])],
+                          for i, m in enumerate(measurements_raw or [])],
         )
         project.validate()
         return project
@@ -814,6 +850,12 @@ class Project:
         """Check every element (raises ``ProjectError``) and normalize the values in place."""
         self.area.validate()
         self.settings.validate()
+        if len(self.transmitters) > MAX_TRANSMITTERS:
+            raise ProjectError(f"transmisores: hay {len(self.transmitters)} (máximo {MAX_TRANSMITTERS})")
+        if len(self.buildings) > MAX_BUILDINGS:
+            raise ProjectError(f"edificios: hay {len(self.buildings)} (máximo {MAX_BUILDINGS})")
+        if len(self.walls) > MAX_WALLS:
+            raise ProjectError(f"muros: hay {len(self.walls)} (máximo {MAX_WALLS})")
         ids = [m.id for m in self.materials]
         if len(set(ids)) != len(ids):
             raise ProjectError("materiales: hay ids repetidos")
@@ -825,6 +867,10 @@ class Project:
             raise ProjectError("transmisores: hay tx_id repetidos (cada transmisor necesita uno distinto)")
         for tx in self.transmitters:
             tx.validate()
+        if self.settings.mode == "hata":
+            for tx in self.enabled_transmitters():
+                if tx.z <= 0.0:
+                    raise ProjectError(f"transmisor {tx.name or tx.tx_id!r}: en modo Hata la altura z debe ser > 0 m")
         for building in self.buildings:
             building.validate(materials)
         for wall in self.walls:
@@ -1079,10 +1125,12 @@ def _probe_wifi(project, sim, entries, wifi) -> Dict[str, Any]:
     interferers.sort(key=lambda d: -d["interference_dbm"])
     i_plus_n = 10.0 * math.log10(total_mw)
     sinr = float("nan") if unknown else power[k] - i_plus_n
+    shared_powers = [power[j] for j in range(len(entries)) if j != k and bands_overlap(channels[j], serving)]
+    contention: Any = float("nan") if any(math.isnan(p) for p in shared_powers) \
+        else sum(1 for p in shared_powers if p >= s.wifi_cca_dbm)
     out = {"serving_tx_id": sim.transmitters[k].tx_id, "rx_power_dbm": power[k], "noise_dbm": noise_dbm,
            "interference_plus_noise_dbm": i_plus_n, "sinr_db": sinr, "interferers": interferers,
-           "contention": sum(1 for j, e in enumerate(entries) if j != k and bands_overlap(channels[j], serving)
-                             and power[j] >= s.wifi_cca_dbm)}
+           "contention": contention}
     if standards[k] is not None:
         mcs, rate = best_mcs(sinr, standards[k], int(round(serving.width_hz / 1e6)), streams[k], s.wifi_guard_interval_us)
         out.update({"standard": standards[k], "width_mhz": int(round(serving.width_hz / 1e6)), "streams": streams[k],
@@ -1163,7 +1211,7 @@ def _empirical_point(model, tx: Transmitter, x: float, y: float, z: float, sim=N
         pl = float(model.path_loss(distance_m=distance, frequency_hz=tx.frequency_hz, ht_m=tx.z, hr_m=max(z, 1e-3),
                                    tx_gain_dbi=tx.antenna_gain_dbi))
     if not tx.is_isotropic:
-        phi = math.degrees(math.atan2(y - tx.y, x - tx.x))
+        phi = tx.azimuth_deg if ground < 1e-9 else math.degrees(math.atan2(y - tx.y, x - tx.x))
         theta = math.degrees(math.atan2(z - tx.z, max(1e-6, ground)))
         pl -= tx.pattern_gain_db(phi, theta)
     out: Dict[str, Any] = {}

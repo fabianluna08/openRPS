@@ -113,10 +113,12 @@ def plan_channels(project, result=None, include_dfs: bool = False, include_unii4
     # Candidates of each AP: (primary channel, ChannelSpec); fixed transmitters have only their current one
     candidates: List[List[Tuple[Optional[int], ChannelSpec]]] = []
     current: List[int] = []
+    allowed_counts: List[int] = []
     for k, tx in enumerate(sim.transmitters):
         spec = specs[tx.tx_id]
         if standards[k] is None:
             candidates.append([(None, channels[k])])
+            allowed_counts.append(1)
             current.append(0)
             continue
         blocks = allowed_blocks(spec.wifi_band, spec.wifi_width_mhz, include_dfs, include_unii4)
@@ -125,6 +127,7 @@ def plan_channels(project, result=None, include_dfs: bool = False, include_unii4
             primary = spec.wifi_channel if spec.wifi_channel in block else block[0]
             options.append((primary, ChannelSpec(channel_center_hz(spec.wifi_band, primary, spec.wifi_width_mhz),
                                                  spec.wifi_width_mhz * 1e6)))
+        n_allowed = len(options)
         here = [i for i, (_, c) in enumerate(options) if c == channels[k]]
         if here:
             current.append(here[0])
@@ -135,6 +138,7 @@ def plan_channels(project, result=None, include_dfs: bool = False, include_unii4
                 notes.append(f"{spec.name or spec.tx_id}: no hay canales permitidos de {spec.wifi_width_mhz} MHz en "
                              f"{spec.wifi_band} GHz con estas opciones; se deja el actual")
         candidates.append(options)
+        allowed_counts.append(n_allowed if n_allowed > 0 else len(options))
 
     factor_cache: Dict[Tuple[ChannelSpec, ChannelSpec], float] = {}
 
@@ -167,10 +171,10 @@ def plan_channels(project, result=None, include_dfs: bool = False, include_unii4
         for _ in range(50):
             changed = False
             for k in range(n):
-                if len(candidates[k]) < 2:
+                if allowed_counts[k] < 2:
                     continue
                 keep = choice[k]
-                for option in range(len(candidates[k])):
+                for option in range(allowed_counts[k]):
                     if option == keep:
                         continue
                     choice[k] = option
@@ -182,9 +186,10 @@ def plan_channels(project, result=None, include_dfs: bool = False, include_unii4
                 break
         return choice, best
 
-    best_choice, best_value = descend(list(current))
+    init = [c if c < allowed_counts[k] else 0 for k, c in enumerate(current)]
+    best_choice, best_value = descend(init)
     for _ in range(max(0, restarts)):
-        start = [int(rng.integers(len(c))) for c in candidates]
+        start = [int(rng.integers(allowed_counts[k])) for k in range(n)]
         choice, value = descend(start)
         if value > best_value + 1e-12:
             best_choice, best_value = choice, value

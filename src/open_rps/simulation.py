@@ -7,11 +7,11 @@ import csv
 import json
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .models import PropagationModel
+from .models import Cost231Hata, OkumuraHata, PropagationModel
 from .multipath import ChannelImpulseResponse, circular_angular_spread, rms_delay_spread
 from .raytracer import RayTracer, Transmitter, PlanarReflector
 from .wifi import STANDARDS, ChannelSpec, bands_overlap, best_mcs, overlap_matrix
@@ -221,6 +221,8 @@ class SimulationResult:
         channels = list(self.tx_channels)
         index = self.best_server_indices()
         num_tx = self.rx_power_dbm.shape[0]
+        if len(standards) != num_tx or len(streams) != num_tx:
+            raise ValueError(f"standards/streams must match number of transmitters ({num_tx})")
         served = (index >= 0) & (index < num_tx)
         power = np.asarray(self.rx_power_dbm, dtype=float)
         mcs = np.full(index.shape, np.nan)
@@ -240,7 +242,7 @@ class SimulationResult:
             for j, other in enumerate(channels):
                 if j != s and bands_overlap(spec, other):
                     with np.errstate(invalid="ignore"):
-                        count += power[j] >= cca_dbm
+                        count = np.where(np.isnan(power[j]), np.nan, count + (power[j] >= cca_dbm))
             contention[sel] = count[sel]
         self.wifi_mcs, self.wifi_rate_mbps, self.wifi_contention = mcs, rate, contention
         self.wifi_settings = {"standards": list(standards), "streams": [int(n) for n in streams],
@@ -258,12 +260,18 @@ class SimulationResult:
         sinr, i_plus_n = self.sinr_map(noise_figure_db, bandwidth_hz, temperature_k)
         self.sinr_db = sinr
         self.interference_plus_noise_dbm = i_plus_n
-        self.sinr_settings = {
+        settings: Dict[str, Any] = {
             "noise_figure_db": float(noise_figure_db),
             "bandwidth_hz": float(bandwidth_hz),
             "temperature_k": float(temperature_k),
             "noise_power_dbm": thermal_noise_dbm(bandwidth_hz, noise_figure_db, temperature_k),
         }
+        if self.tx_channels is not None:
+            settings["per_channel_bandwidth_hz"] = [float(c.width_hz) for c in self.tx_channels]
+            settings["per_channel_noise_power_dbm"] = [
+                thermal_noise_dbm(c.width_hz, noise_figure_db, temperature_k) for c in self.tx_channels
+            ]
+        self.sinr_settings = settings
         return sinr
 
     def export_csv(self, filename: str):
@@ -363,7 +371,8 @@ def _make_axis(v_range: Tuple[float, float], resolution_m: float, name: str) -> 
     v_min, v_max = float(v_range[0]), float(v_range[1])
     if not (np.isfinite(v_min) and np.isfinite(v_max)) or v_max < v_min:
         raise ValueError(f"{name} must be (min, max) with finite min <= max, got {v_range!r}")
-    return np.arange(v_min, v_max + 1e-5, resolution_m)
+    n = int(math.floor((v_max - v_min) / resolution_m + 1e-9)) + 1
+    return v_min + np.arange(n, dtype=float) * resolution_m
 
 
 def _make_grid(x_range, y_range, resolution_m: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -706,7 +715,8 @@ class PropagationSimulator:
             distance = ground_distance
             if not use_ground:
                 distance = np.sqrt(distance ** 2 + (rx_height_m - tx.z) ** 2)
-            kwargs = dict(frequency_hz=tx.frequency_hz, ht_m=tx.z, hr_m=rx_height_m,
+            hr_m = max(float(rx_height_m), 1e-3) if isinstance(model, (OkumuraHata, Cost231Hata)) else rx_height_m
+            kwargs = dict(frequency_hz=tx.frequency_hz, ht_m=tx.z, hr_m=hr_m,
                           tx_gain_dbi=tx.antenna_gain_dbi)
             if use_arrays:
                 pl = np.asarray(model.path_loss(distance_m=distance, **kwargs), dtype=float)
@@ -715,7 +725,8 @@ class PropagationSimulator:
                               dtype=float).reshape(distance.shape)
             if not tx.is_isotropic:
                 # Pattern towards the direction Tx -> Rx (same angle convention as the ray tracer)
-                phi = np.degrees(np.arctan2(grid_y - tx.y, grid_x - tx.x))
+                phi = np.where(ground_distance < 1e-9, tx.azimuth_deg,
+                               np.degrees(np.arctan2(grid_y - tx.y, grid_x - tx.x)))
                 theta = np.degrees(np.arctan2(rx_height_m - tx.z, np.maximum(1e-6, ground_distance)))
                 pl = pl - tx.pattern_gain_db(phi, theta)
             if wall_losses:
@@ -724,7 +735,7 @@ class PropagationSimulator:
                 pl = pl + shadow[tx_idx]
             if too_close is not None:
                 pl = np.where(too_close[tx_idx], np.nan, pl)
-            path_loss_db[tx_idx] = pl
+            path_loss_db[tx_idx] = np.where(np.isinf(pl), np.nan, pl)
             rx_power_dbm[tx_idx] = tx.tx_power_dbm - pl
 
         best_index, max_rx_power_dbm = _select_best_server(rx_power_dbm)

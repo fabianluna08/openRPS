@@ -35,4 +35,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # Interfaz gráfica: HTML, CSS, JavaScript y three.js (ver src/open_rps/gui/static/vendor/README.md)
-"open_rps.gui" = ["static/*.html", "static/css/*.css", "static/js/*.js", "static/vendor/*"]
+"open_rps.gui" = ["static/*", "static/**/*"]

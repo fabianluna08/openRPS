@@ -13,6 +13,7 @@ import sys
 import threading
 import webbrowser
 
+from ..project import Project
 from .server import OpenRPSServer, make_server
 
 __all__ = ["OpenRPSServer", "make_server", "main"]
@@ -35,23 +36,32 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    initial_project = None
+    if args.project:
+        try:
+            initial_project = Project.load(args.project)
+        except (OSError, ValueError, TypeError) as error:
+            print(f"[x] No se pudo leer el proyecto {args.project!r}: {error}", file=sys.stderr)
+            return 1
     try:
-        server = make_server(args.host, args.port, args.project, args.verbose)
+        server = OpenRPSServer((args.host, args.port), initial_project, args.project, args.verbose)
     except OSError as error:
         print(f"[x] No se pudo abrir el puerto {args.port}: {error}. Prueba con --port 0", file=sys.stderr)
-        return 1
-    except ValueError as error:
-        print(f"[x] No se pudo leer el proyecto: {error}", file=sys.stderr)
         return 1
     print(f"[*] OpenRPS GUI en {server.url}  (Ctrl+C para salir)")
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("[!] Aviso: el servidor es accesible desde otros equipos de la red")
+    timer = None
     if not args.no_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(server.url)).start()
+        timer = threading.Timer(0.5, lambda: webbrowser.open(server.url))
+        timer.daemon = True
+        timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n[*] Cerrando OpenRPS GUI")
     finally:
+        if timer is not None:
+            timer.cancel()
         server.server_close()
     return 0
